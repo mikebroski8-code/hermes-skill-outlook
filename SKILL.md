@@ -12,6 +12,10 @@ metadata:
 
 Talks directly to Microsoft Graph against a Microsoft 365 account (personal or work/school). Auth runs over a refresh token (in `.credentials/credentials.json`), refreshed autonomously on the first call once the access token has expired.
 
+Collection reads follow Microsoft Graph `@odata.nextLink` pagination, so large calendar/task/list results are not silently truncated after the first page.
+
+Graph resource IDs are URL-encoded before being placed in request paths, so unusual IDs containing reserved characters cannot alter the path.
+
 **What it does:**
 - Read calendars — the default calendar is configurable in `config.json`
 - Create / update / delete events — confirm with the user before any write
@@ -165,6 +169,7 @@ outlook.py create-task --title "Bananas" --list "Shopping"
 ### `complete-task` — mark task done
 
 ```bash
+outlook.py complete-task <TASK_ID> --list "Shopping" --dry-run
 outlook.py complete-task <TASK_ID> --list "Shopping"
 ```
 
@@ -283,6 +288,7 @@ In Microsoft To Do these are "steps", in Graph `checklistItems`.
 ```bash
 outlook.py steps <TASK_ID> --list "Shopping"
 outlook.py add-step <TASK_ID> --title "Scan receipt" --list "Shopping"
+outlook.py complete-step <TASK_ID> <STEP_ID> --list "Shopping" --dry-run
 outlook.py complete-step <TASK_ID> <STEP_ID> --list "Shopping"
 outlook.py delete-step <TASK_ID> <STEP_ID> --list "Shopping" --dry-run
 outlook.py delete-step <TASK_ID> <STEP_ID> --list "Shopping"
@@ -323,7 +329,7 @@ outlook.py audit-log --op delete-event         # delete ops only
 outlook.py audit-log --tail 50 --op create-event
 ```
 
-Reads `audit.log` (append-only JSON-Lines, one per write op). Fields per entry: `ts` (UTC ISO), `op`, plus contextual fields (id, subject, list, task_id, ...).
+Reads `audit.log` (append-only JSON-Lines, one per write op, written with owner-only `0600` permissions). Fields per entry: `ts` (UTC ISO), `op`, plus contextual fields (id, subject, list, task_id, ...).
 
 Use cases:
 - "What got created yesterday?" → `audit-log --tail 50 --op create-event`
@@ -357,7 +363,7 @@ Useful when an Outlook call fails and it's unclear whether it's auth or another 
 
 **Files:**
 - Never hand-edit `.credentials/credentials.json` — the script maintains it autonomously on refresh; an atomic rename guards against corruption.
-- `audit.log` — append-only JSON-Lines for every write. Format: `{"ts":"ISO-UTC","op":"name","id":...,...}`. Useful forensics for unintended changes.
+- `audit.log` — append-only JSON-Lines for every write, chmod `0600` because it can contain private task titles and calendar subjects. Format: `{"ts":"ISO-UTC","op":"name","id":...,...}`. Useful forensics for unintended changes.
 
 ## Configuration
 

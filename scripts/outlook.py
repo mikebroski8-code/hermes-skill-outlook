@@ -56,11 +56,20 @@ TZ = os.environ.get("OUTLOOK_TZ", "UTC")
 _ID_PREFIXES = ("AAMk", "AQMk")
 
 
-def _looks_like_id(s: str) -> bool:
-    return s.startswith(_ID_PREFIXES) and len(s) >= 60
+def _looks_like_id(s: str | None) -> bool:
+    return bool(s and (len(s) >= 60 or s.startswith(_ID_PREFIXES)))
 
 
-# TZ-aware suffixes: 'Z', '+02:00', '-0500'.  Must NOT be present in
+def _gid(value: str) -> str:
+    """Encode a Microsoft Graph path segment.
+
+    Graph IDs often look URL-safe, until they do not.  Encoding every segment
+    avoids broken paths and prevents an ID containing `/`, `?`, or `#` from
+    changing the requested resource.
+    """
+    return quote(str(value), safe="")
+
+
 # --start/--end because Graph wants a naive dateTime plus a separate
 # timeZone field; mixing both makes the result ambiguous (off-by-one
 # when the caller hardcodes a summer offset).
@@ -106,14 +115,33 @@ def _txid(*parts: str) -> str:
 def _audit(op: str, **kw) -> None:
     """One JSON line per write-operation, append-only.
     The agent's stdout still sees the normal JSON output;
-    this is for forensic 'who modified what when'."""
+    this is for forensic 'who modified what when'.
+
+    The log can contain private calendar subjects and task titles, so create it
+    with owner-only permissions and re-apply 0600 on every write in case the
+    file was created before this hardening existed.
+    """
+    fd = None
     try:
-        with AUDIT_LOG.open("a", encoding="utf-8") as f:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(AUDIT_LOG, flags, 0o600)
+        # If audit.log already existed with looser permissions, tighten the
+        # open file descriptor before writing any private task/calendar data.
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            fd = None  # fd ownership transferred to the file object
             f.write(json.dumps(
                 {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                  "op": op, **kw},
                 ensure_ascii=False) + "\n")
     except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         pass  # never let logging break a real op
 
 
@@ -185,7 +213,13 @@ def gapi(method: str, path: str, token: str, **kw):
     headers = kw.pop("headers", {})
     headers["Authorization"] = f"Bearer {token}"
     headers.setdefault("Prefer", f'outlook.timezone="{TZ}"')
-    r = requests.request(method, f"{GRAPH}{path}", headers=headers, timeout=30, **kw)
+    if path.startswith("https://"):
+        if not path.startswith(f"{GRAPH}/"):
+            raise SystemExit(f"refusing to send Graph token to non-Graph URL: {path}")
+        url = path
+    else:
+        url = f"{GRAPH}{path}"
+    r = requests.request(method, url, headers=headers, timeout=30, **kw)
     if r.status_code == 401:
         first_body = r.text[:300]
         try:
@@ -199,11 +233,30 @@ def gapi(method: str, path: str, token: str, **kw):
             )
             sys.exit(1)
         headers["Authorization"] = f"Bearer {creds['access_token']}"
-        r = requests.request(method, f"{GRAPH}{path}", headers=headers, timeout=30, **kw)
+        r = requests.request(method, url, headers=headers, timeout=30, **kw)
     if r.status_code >= 400:
         sys.stderr.write(f"Graph {method} {path} -> {r.status_code}\n{r.text[:500]}\n")
         r.raise_for_status()
     return r.json() if r.text else {}
+
+
+def gapi_paged(path: str, token: str, *, max_items: int | None = None, **kw) -> list:
+    """Return all ``value`` items from a Graph collection, following
+    ``@odata.nextLink`` until exhausted.
+
+    Microsoft Graph silently paginates many collection endpoints even when a
+    request includes ``$top=100``.  Agents should not accidentally miss the 101st
+    task/event/calendar because pagination was hidden behind a nextLink.
+    """
+    out = []
+    next_path: str | None = path
+    while next_path:
+        data = gapi("GET", next_path, token, **kw)
+        out.extend(data.get("value", []))
+        if max_items is not None and len(out) >= max_items:
+            return out[:max_items]
+        next_path = data.get("@odata.nextLink")
+    return out
 
 
 _WEEKDAY_MAP = {
@@ -284,7 +337,7 @@ def _resolve_calendar(arg: str | None, token: str, conf: dict) -> str:
         return gapi("GET", "/me/calendar?$select=id", token)["id"]
     if _looks_like_id(arg):
         return arg
-    cals = gapi("GET", "/me/calendars?$top=100", token).get("value", [])
+    cals = gapi_paged("/me/calendars?$top=100", token)
     for c in cals:
         if c["name"].lower() == arg.lower():
             return c["id"]
@@ -294,7 +347,7 @@ def _resolve_calendar(arg: str | None, token: str, conf: dict) -> str:
 
 
 def _resolve_list(arg: str | None, token: str) -> tuple[str, str]:
-    lists = gapi("GET", "/me/todo/lists?$top=100", token).get("value", [])
+    lists = gapi_paged("/me/todo/lists?$top=100", token)
     if not lists:
         raise SystemExit("no To Do lists found on this account")
     if not arg:
@@ -326,14 +379,13 @@ def _fetch_calendar_view(cal_id: str, cal_name: str, start_z: str, end_z: str,
     Returns a list of formatted event dicts (with the ``calendar`` name attached
     so aggregated multi-calendar output can show provenance)."""
     path = (
-        f"/me/calendars/{cal_id}/calendarView"
+        f"/me/calendars/{_gid(cal_id)}/calendarView"
         f"?startDateTime={start_z}&endDateTime={end_z}"
         f"&$orderby=start/dateTime&$top=100"
         f"&$select=id,subject,start,end,location,bodyPreview,isAllDay,organizer,webLink,type,seriesMasterId"
     )
-    data = gapi("GET", path, token)
     out = []
-    for e in data.get("value", []):
+    for e in gapi_paged(path, token):
         out.append(
             {
                 "id": e["id"],
@@ -371,7 +423,7 @@ def cmd_events(args):
         # /me/calendarView is user-default-only and silently drops shared
         # calendars — iterate over /me/calendars per-id (same pattern as
         # cmd_search_events) to actually cover ALL owned + shared calendars.
-        cals = gapi("GET", "/me/calendars?$top=100&$select=id,name", token).get("value", [])
+        cals = gapi_paged("/me/calendars?$top=100&$select=id,name", token)
         out = []
         for c in cals:
             out.extend(_fetch_calendar_view(c["id"], c["name"], start_z, end_z, token))
@@ -399,16 +451,15 @@ def cmd_search_events(args):
     # OData string escape: double the apostrophes.
     q = args.query.replace("'", "''")
     fq = quote(q)
-    cals = gapi("GET", "/me/calendars?$top=100&$select=id,name", token).get("value", [])
+    cals = gapi_paged("/me/calendars?$top=100&$select=id,name", token)
     out: list = []
     for c in cals:
-        path = (f"/me/calendars/{c['id']}/events"
+        path = (f"/me/calendars/{_gid(c['id'])}/events"
                 f"?$filter=contains(subject,'{fq}')"
                 f"&$top={args.limit}"
                 f"&$orderby=start/dateTime desc"
                 f"&$select=id,subject,start,end,location,bodyPreview,type,seriesMasterId,webLink")
-        data = gapi("GET", path, token)
-        for e in data.get("value", []):
+        for e in gapi_paged(path, token, max_items=args.limit):
             out.append({
                 "id": e["id"],
                 "calendar": c["name"],
@@ -435,7 +486,7 @@ def cmd_event_detail(args):
     you need attendees/categories/recurrence/createdDateTime."""
     token, conf = get_token()
     cal_id = _resolve_calendar(args.calendar, token, conf)
-    ev = gapi("GET", f"/me/calendars/{cal_id}/events/{args.event_id}", token)
+    ev = gapi("GET", f"/me/calendars/{_gid(cal_id)}/events/{_gid(args.event_id)}", token)
     # Slim down to the useful fields; raw Graph payload has dozens.
     out = {
         "id": ev["id"],
@@ -493,9 +544,10 @@ def cmd_audit_log(args):
 
 def cmd_calendars(args):
     token, _ = get_token()
-    cals = gapi("GET",
-                "/me/calendars?$top=100&$select=id,name,owner,isDefaultCalendar,canEdit,color",
-                token).get("value", [])
+    cals = gapi_paged(
+        "/me/calendars?$top=100&$select=id,name,owner,isDefaultCalendar,canEdit,color",
+        token,
+    )
     out = []
     for c in cals:
         out.append({
@@ -542,7 +594,7 @@ def cmd_update_event(args):
     # series-master mutations.  Attendees are listed verbatim — the agent
     # decides whether they're the user's own addresses or really external
     # invitees.  Avoids hard-coding email heuristics.
-    pre = gapi("GET", f"/me/calendars/{cal_id}/events/{args.event_id}"
+    pre = gapi("GET", f"/me/calendars/{_gid(cal_id)}/events/{_gid(args.event_id)}"
                f"?$select=type,subject,attendees", token)
     warnings: list[str] = []
     if pre.get("type") == "seriesMaster":
@@ -570,7 +622,7 @@ def cmd_update_event(args):
             out["WARNINGS"] = warnings
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return
-    res = gapi("PATCH", f"/me/calendars/{cal_id}/events/{args.event_id}",
+    res = gapi("PATCH", f"/me/calendars/{_gid(cal_id)}/events/{_gid(args.event_id)}",
                token, json=body)
     _audit("update-event", id=args.event_id, fields=list(body.keys()),
            series_master=(pre.get("type") == "seriesMaster"),
@@ -613,7 +665,7 @@ def cmd_update_task(args):
                           "task_id": args.task_id, "patch": body},
                          indent=2, ensure_ascii=False))
         return
-    res = gapi("PATCH", f"/me/todo/lists/{list_id}/tasks/{args.task_id}",
+    res = gapi("PATCH", f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}",
                token, json=body)
     _audit("update-task", id=args.task_id, list=list_name,
            fields=list(body.keys()))
@@ -629,8 +681,8 @@ def cmd_delete_step(args):
     if args.dry_run:
         # Fetch the step so the preview is meaningful.
         meta = gapi("GET",
-                    f"/me/todo/lists/{list_id}/tasks/{args.task_id}"
-                    f"/checklistItems/{args.step_id}",
+                    f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}"
+                    f"/checklistItems/{_gid(args.step_id)}",
                     token)
         print(json.dumps({"dry_run": True, "would_delete": {
             "id": args.step_id, "task_id": args.task_id, "list": list_name,
@@ -639,8 +691,8 @@ def cmd_delete_step(args):
         }}, indent=2, ensure_ascii=False))
         return
     gapi("DELETE",
-         f"/me/todo/lists/{list_id}/tasks/{args.task_id}"
-         f"/checklistItems/{args.step_id}",
+         f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}"
+         f"/checklistItems/{_gid(args.step_id)}",
          token)
     _audit("delete-step", id=args.step_id, list=list_name,
            task_id=args.task_id)
@@ -684,7 +736,7 @@ def cmd_create_event(args):
         print(json.dumps({"dry_run": True, "calendar": cal_id, "body": body},
                          indent=2, ensure_ascii=False))
         return
-    res = gapi("POST", f"/me/calendars/{cal_id}/events", token, json=body)
+    res = gapi("POST", f"/me/calendars/{_gid(cal_id)}/events", token, json=body)
     _audit("create-event", id=res["id"], subject=res.get("subject"),
            start=body["start"]["dateTime"],
            recurring=bool(res.get("recurrence")))
@@ -698,7 +750,7 @@ def cmd_delete_event(args):
     token, conf = get_token()
     cal_id = _resolve_calendar(args.calendar, token, conf)
     # Fetch event metadata for the operator to confirm in the dry-run / log.
-    meta = gapi("GET", f"/me/calendars/{cal_id}/events/{args.event_id}"
+    meta = gapi("GET", f"/me/calendars/{_gid(cal_id)}/events/{_gid(args.event_id)}"
                 f"?$select=subject,start,end,isAllDay,type,seriesMasterId,recurrence",
                 token)
     ev_type = meta.get("type")
@@ -727,14 +779,14 @@ def cmd_delete_event(args):
         print(json.dumps({"dry_run": True, "would_delete": preview},
                          indent=2, ensure_ascii=False))
         return
-    gapi("DELETE", f"/me/calendars/{cal_id}/events/{args.event_id}", token)
+    gapi("DELETE", f"/me/calendars/{_gid(cal_id)}/events/{_gid(args.event_id)}", token)
     _audit("delete-event", **preview)
     print(json.dumps({"deleted": preview}, indent=2, ensure_ascii=False))
 
 
 def cmd_lists(args):
     token, _ = get_token()
-    lists = gapi("GET", "/me/todo/lists?$top=100", token).get("value", [])
+    lists = gapi_paged("/me/todo/lists?$top=100", token)
     print(
         json.dumps(
             [
@@ -752,13 +804,12 @@ def cmd_tasks(args):
     token, _ = get_token()
     list_id, list_name = _resolve_list(args.list, token)
     filter_ = "" if args.all else "&$filter=status ne 'completed'"
-    data = gapi(
-        "GET",
-        f"/me/todo/lists/{list_id}/tasks?$top=100&$orderby=createdDateTime desc{filter_}",
+    tasks = gapi_paged(
+        f"/me/todo/lists/{_gid(list_id)}/tasks?$top=100&$orderby=createdDateTime desc{filter_}",
         token,
     )
     out = []
-    for t in data.get("value", []):
+    for t in tasks:
         rec = t.get("recurrence")
         rec_summary = None
         if rec:
@@ -806,7 +857,7 @@ def cmd_create_task(args):
         print(json.dumps({"dry_run": True, "list": list_name, "body": body},
                          indent=2, ensure_ascii=False))
         return
-    res = gapi("POST", f"/me/todo/lists/{list_id}/tasks", token, json=body)
+    res = gapi("POST", f"/me/todo/lists/{_gid(list_id)}/tasks", token, json=body)
     _audit("create-task", id=res["id"], list=list_name,
            title=res.get("title"),
            recurring=bool(res.get("recurrence")))
@@ -818,14 +869,21 @@ def cmd_create_task(args):
 def cmd_complete_task(args):
     token, _ = get_token()
     list_id, list_name = _resolve_list(args.list, token)
+    meta = gapi("GET", f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}", token)
+    preview = {"id": args.task_id, "list": list_name,
+               "title": meta.get("title"), "current_status": meta.get("status")}
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "would_complete": preview},
+                         indent=2, ensure_ascii=False))
+        return
     gapi(
         "PATCH",
-        f"/me/todo/lists/{list_id}/tasks/{args.task_id}",
+        f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}",
         token,
         json={"status": "completed"},
     )
-    _audit("complete-task", id=args.task_id, list=list_name)
-    print(json.dumps({"status": "completed", "id": args.task_id, "list": list_name},
+    _audit("complete-task", **preview)
+    print(json.dumps({"status": "completed", **preview},
                      indent=2, ensure_ascii=False))
 
 
@@ -834,7 +892,7 @@ def cmd_delete_task(args):
     list_id, list_name = _resolve_list(args.list, token)
     # No $select — todoTask collection/item resource rejects it with 400.
     meta = gapi("GET",
-                f"/me/todo/lists/{list_id}/tasks/{args.task_id}",
+                f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}",
                 token)
     preview = {"id": args.task_id, "list": list_name,
                "title": meta.get("title"), "status": meta.get("status")}
@@ -842,7 +900,7 @@ def cmd_delete_task(args):
         print(json.dumps({"dry_run": True, "would_delete": preview},
                          indent=2, ensure_ascii=False))
         return
-    gapi("DELETE", f"/me/todo/lists/{list_id}/tasks/{args.task_id}", token)
+    gapi("DELETE", f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}", token)
     _audit("delete-task", **preview)
     print(json.dumps({"deleted": preview}, indent=2, ensure_ascii=False))
 
@@ -873,7 +931,7 @@ def cmd_rename_list(args):
                           "rename": {"from": old_name, "to": args.new_name}},
                          indent=2, ensure_ascii=False))
         return
-    res = gapi("PATCH", f"/me/todo/lists/{list_id}", token, json=body)
+    res = gapi("PATCH", f"/me/todo/lists/{_gid(list_id)}", token, json=body)
     _audit("rename-list", id=list_id, old_name=old_name, new_name=res["displayName"])
     print(json.dumps({"id": list_id, "old_name": old_name,
                       "new_name": res["displayName"]},
@@ -885,7 +943,7 @@ def cmd_delete_list(args):
     list_id, list_name = _resolve_list(args.list, token)
     # Detect Graph's built-in defaultList / flaggedEmails by metadata, not by
     # tenant-specific id prefix.  Graph rejects DELETE on those anyway.
-    meta = gapi("GET", f"/me/todo/lists/{list_id}", token)
+    meta = gapi("GET", f"/me/todo/lists/{_gid(list_id)}", token)
     well_known = meta.get("wellknownListName") or "none"
     if well_known != "none" and not args.allow_default:
         raise SystemExit(
@@ -894,9 +952,8 @@ def cmd_delete_list(args):
             "force-try anyway (Graph will likely reject)."
         )
     # Show what's about to be lost.  No $select — Graph rejects it on this
-    # collection ("RequestBroker--ParseUri" 400).  Tasks list is small enough.
-    tasks = gapi("GET", f"/me/todo/lists/{list_id}/tasks?$top=100",
-                 token).get("value", [])
+    # collection ("RequestBroker--ParseUri" 400).
+    tasks = gapi_paged(f"/me/todo/lists/{_gid(list_id)}/tasks?$top=100", token)
     preview = {"id": list_id, "name": list_name,
                "task_count": len(tasks),
                "open_tasks": [t["title"] for t in tasks if t["status"] != "completed"][:20]}
@@ -904,7 +961,7 @@ def cmd_delete_list(args):
         print(json.dumps({"dry_run": True, "would_delete": preview},
                          indent=2, ensure_ascii=False))
         return
-    gapi("DELETE", f"/me/todo/lists/{list_id}", token)
+    gapi("DELETE", f"/me/todo/lists/{_gid(list_id)}", token)
     _audit("delete-list", **preview)
     print(json.dumps({"deleted": preview}, indent=2, ensure_ascii=False))
 
@@ -914,15 +971,14 @@ def cmd_delete_list(args):
 def cmd_steps(args):
     token, _ = get_token()
     list_id, list_name = _resolve_list(args.list, token)
-    data = gapi(
-        "GET",
-        f"/me/todo/lists/{list_id}/tasks/{args.task_id}/checklistItems?$top=100",
+    steps = gapi_paged(
+        f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}/checklistItems?$top=100",
         token,
     )
     out = [
         {"id": s["id"], "display_name": s["displayName"],
          "is_checked": s["isChecked"]}
-        for s in data.get("value", [])
+        for s in steps
     ]
     print(json.dumps({"list": list_name, "task_id": args.task_id,
                       "count": len(out), "steps": out},
@@ -940,7 +996,7 @@ def cmd_add_step(args):
         return
     res = gapi(
         "POST",
-        f"/me/todo/lists/{list_id}/tasks/{args.task_id}/checklistItems",
+        f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}/checklistItems",
         token, json=body,
     )
     _audit("add-step", id=res["id"], list=list_name,
@@ -953,15 +1009,26 @@ def cmd_add_step(args):
 def cmd_complete_step(args):
     token, _ = get_token()
     list_id, list_name = _resolve_list(args.list, token)
+    meta = gapi(
+        "GET",
+        f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}/checklistItems/{_gid(args.step_id)}",
+        token,
+    )
+    preview = {"id": args.step_id, "list": list_name,
+               "task_id": args.task_id,
+               "display_name": meta.get("displayName"),
+               "current_checked": meta.get("isChecked")}
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "would_complete": preview},
+                         indent=2, ensure_ascii=False))
+        return
     gapi(
         "PATCH",
-        f"/me/todo/lists/{list_id}/tasks/{args.task_id}/checklistItems/{args.step_id}",
+        f"/me/todo/lists/{_gid(list_id)}/tasks/{_gid(args.task_id)}/checklistItems/{_gid(args.step_id)}",
         token, json={"isChecked": True},
     )
-    _audit("complete-step", id=args.step_id, list=list_name,
-           task_id=args.task_id)
-    print(json.dumps({"checked": True, "id": args.step_id,
-                      "task_id": args.task_id, "list": list_name},
+    _audit("complete-step", **preview)
+    print(json.dumps({"checked": True, **preview},
                      indent=2, ensure_ascii=False))
 
 
@@ -1090,6 +1157,7 @@ def main():
     cc = sub.add_parser("complete-task", help="mark task completed")
     cc.add_argument("task_id")
     cc.add_argument("--list")
+    cc.add_argument("--dry-run", action="store_true")
     cc.set_defaults(func=cmd_complete_task)
 
     dt = sub.add_parser("delete-task", help="delete todo task")
@@ -1147,6 +1215,7 @@ def main():
     cs.add_argument("task_id")
     cs.add_argument("step_id")
     cs.add_argument("--list")
+    cs.add_argument("--dry-run", action="store_true")
     cs.set_defaults(func=cmd_complete_step)
 
     ds = sub.add_parser("delete-step", help="delete a checklist item")

@@ -9,7 +9,9 @@ Originally proposed upstream as [NousResearch/hermes-agent#25979](https://github
 - **Calendar:** read (single / all / shared calendars), create, update, delete, keyword-search, full event detail — with recurrence (daily/weekly/monthly/yearly), all-day events, and series-master safety warnings.
 - **Microsoft To Do:** lists, tasks, subtasks ("steps"), create/update/complete/delete, recurrence, list CRUD.
 - **Idempotent writes** via content-based `transactionId` (Graph dedupes retries within 6h).
-- **Write-op audit log** (append-only JSON-Lines) for "who changed what when" forensics.
+- **Write-op audit log** (append-only JSON-Lines, owner-only `0600`) for "who changed what when" forensics.
+- **Pagination-safe reads** — follows Microsoft Graph `@odata.nextLink` so large calendars/task lists are not silently truncated.
+- **Graph path IDs are URL-encoded** before use, so unusual IDs cannot corrupt the requested path.
 - **Autonomous token refresh** — the script refreshes the access token on expiry; you only authenticate once.
 
 Output is always JSON; errors go to stderr with exit 1. No framework, no build step — just Python + `requests`.
@@ -81,6 +83,7 @@ python3 scripts/outlook.py create-task --title "Bananas" --list "Shopping"
 
 - **Timezone:** defaults to `UTC`. Override with the `OUTLOOK_TZ` env var (e.g. `OUTLOOK_TZ="Europe/Berlin"`). `--start`/`--end` must be timezone-*naive* ISO (no `Z`, no offset) — the TZ is applied via a Graph `Prefer` header.
 - **Credentials never leave your machine.** `.credentials/` is gitignored; only `config.example.json` is tracked.
+- **Local audit log privacy:** `audit.log` is gitignored and written with owner-only `0600` permissions because it can contain task titles and calendar subjects.
 - **Writes are confirm-first by design.** Every mutating subcommand supports `--dry-run`, which returns the request body without side effects — wire your agent to show the dry run and get a yes before the real call.
 
 ## Tests
